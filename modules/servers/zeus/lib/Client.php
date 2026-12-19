@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Zeus\Whmcs;
 
+use JsonException;
 use RuntimeException;
 
 /**
@@ -35,8 +36,8 @@ final class ApiException extends RuntimeException
 /**
  * HTTP client for the Zeus Reseller Product API (/api/reseller/v1/*).
  *
- * Uses Bearer Sanctum tokens and supports deterministic Idempotency-Key headers
- * on credit-charging operations so WHMCS retries never double-charge resellers.
+ * Uses Bearer Sanctum tokens over HTTPS and enforces strict JSON contracts
+ * plus deterministic Idempotency-Key headers on credit-charging operations.
  */
 final class Client
 {
@@ -44,6 +45,7 @@ final class Client
     private string $token;
     private int $timeout;
     private bool $verifyTls;
+    private bool $allowInsecureHttp;
 
     /** @var callable(string, string, array<string, string>, ?string, int, bool): array{status: int, body: string, error: string} */
     private $transport;
@@ -56,12 +58,14 @@ final class Client
         string $token,
         int $timeout = 15,
         bool $verifyTls = true,
-        ?callable $transport = null
+        ?callable $transport = null,
+        bool $allowInsecureHttp = false
     ) {
         $this->baseUrl = rtrim(trim($baseUrl), '/');
         $this->token = trim($token);
         $this->timeout = max(1, $timeout);
         $this->verifyTls = $verifyTls;
+        $this->allowInsecureHttp = $allowInsecureHttp;
         $this->transport = $transport ?? [self::class, 'curlTransport'];
     }
 
@@ -70,20 +74,35 @@ final class Client
      */
     public function me(): array
     {
-        return $this->request('GET', '/api/reseller/v1/me');
+        $response = $this->request('GET', '/api/reseller/v1/me');
+        $data = is_array($response['data'] ?? null) ? $response['data'] : $response;
+
+        if ($data === [] || (! isset($data['id']) && ! isset($data['username']) && ! isset($data['email']) && ! isset($data['credits']))) {
+            throw new ApiException('Zeus API /me returned an unexpected empty or invalid reseller profile.');
+        }
+
+        return $response;
     }
 
     /**
      * @return array<string, mixed>
      */
-    public function listLines(?string $search = null, int $perPage = 25): array
+    public function listLines(?string $search = null, int $perPage = 100, int $page = 1): array
     {
-        $query = ['per_page' => max(1, min(100, $perPage))];
+        $query = [
+            'per_page' => max(1, min(100, $perPage)),
+            'page' => max(1, $page),
+        ];
         if ($search !== null && $search !== '') {
             $query['search'] = $search;
         }
 
-        return $this->request('GET', '/api/reseller/v1/lines?'.http_build_query($query));
+        $response = $this->request('GET', '/api/reseller/v1/lines?'.http_build_query($query));
+        if (! isset($response['data']) || ! is_array($response['data'])) {
+            throw new ApiException('Zeus API /lines returned an unexpected response structure.');
+        }
+
+        return $response;
     }
 
     /**
@@ -91,7 +110,19 @@ final class Client
      */
     public function getLine(int $lineId): array
     {
-        return $this->request('GET', '/api/reseller/v1/lines/'.$lineId);
+        if ($lineId <= 0) {
+            throw new ApiException('Line ID must be a positive integer.');
+        }
+
+        $response = $this->request('GET', '/api/reseller/v1/lines/'.$lineId);
+        $data = is_array($response['data'] ?? null) ? $response['data'] : [];
+        $returnedId = self::parsePositiveInt($data['id'] ?? null);
+
+        if ($returnedId === null || $returnedId !== $lineId) {
+            throw new ApiException(sprintf('Zeus API returned unexpected line payload for line #%d.', $lineId));
+        }
+
+        return $response;
     }
 
     /**
@@ -109,8 +140,14 @@ final class Client
     public function createLine(array $payload, ?string $idempotencyKey = null): array
     {
         $clean = array_filter($payload, static fn ($v): bool => $v !== null && $v !== '');
+        $response = $this->request('POST', '/api/reseller/v1/lines', $clean, $idempotencyKey);
+        $data = is_array($response['data'] ?? null) ? $response['data'] : [];
 
-        return $this->request('POST', '/api/reseller/v1/lines', $clean, $idempotencyKey);
+        if (self::parsePositiveInt($data['id'] ?? null) === null) {
+            throw new ApiException('Zeus API did not return a valid numeric line ID after provisioning.');
+        }
+
+        return $response;
     }
 
     /**
@@ -119,7 +156,14 @@ final class Client
      */
     public function updateLine(int $lineId, array $payload): array
     {
+        if ($lineId <= 0) {
+            throw new ApiException('Line ID must be a positive integer.');
+        }
+
         $clean = array_filter($payload, static fn ($v): bool => $v !== null && $v !== '');
+        if ($clean === []) {
+            throw new ApiException('Update payload cannot be empty.');
+        }
 
         return $this->request('PATCH', '/api/reseller/v1/lines/'.$lineId, $clean);
     }
@@ -129,7 +173,11 @@ final class Client
      */
     public function extendLine(int $lineId, int $packageId, string $lineType = 'official', ?string $idempotencyKey = null): array
     {
-        return $this->request(
+        if ($lineId <= 0 || $packageId <= 0) {
+            throw new ApiException('Line ID and Package ID must be positive integers.');
+        }
+
+        $response = $this->request(
             'POST',
             '/api/reseller/v1/lines/'.$lineId.'/extend',
             [
@@ -138,6 +186,13 @@ final class Client
             ],
             $idempotencyKey
         );
+
+        $data = is_array($response['data'] ?? null) ? $response['data'] : $response;
+        if ($data === []) {
+            throw new ApiException('Zeus API /extend returned an empty response.');
+        }
+
+        return $response;
     }
 
     /**
@@ -145,7 +200,7 @@ final class Client
      */
     public function enableLine(int $lineId): array
     {
-        return $this->request('POST', '/api/reseller/v1/lines/'.$lineId.'/enable');
+        return $this->request('POST', '/api/reseller/v1/lines/'.$lineId.'/enable', null, null, true);
     }
 
     /**
@@ -153,7 +208,7 @@ final class Client
      */
     public function disableLine(int $lineId): array
     {
-        return $this->request('POST', '/api/reseller/v1/lines/'.$lineId.'/disable');
+        return $this->request('POST', '/api/reseller/v1/lines/'.$lineId.'/disable', null, null, true);
     }
 
     /**
@@ -161,16 +216,16 @@ final class Client
      */
     public function killLine(int $lineId): array
     {
-        return $this->request('POST', '/api/reseller/v1/lines/'.$lineId.'/kill');
+        return $this->request('POST', '/api/reseller/v1/lines/'.$lineId.'/kill', null, null, true);
     }
 
     public function deleteLine(int $lineId): void
     {
-        $this->request('DELETE', '/api/reseller/v1/lines/'.$lineId);
+        $this->request('DELETE', '/api/reseller/v1/lines/'.$lineId, null, null, true);
     }
 
     /**
-     * Resolve a line ID from either a stored custom field value or username lookup.
+     * Resolve a line ID from either a stored custom field value or paginated exact-username lookup.
      */
     public function resolveLineId(?int $storedLineId, string $username): int
     {
@@ -178,38 +233,89 @@ final class Client
             return $storedLineId;
         }
 
-        if (trim($username) === '') {
+        $username = trim($username);
+        if ($username === '') {
             throw new ApiException('Cannot locate Zeus line: both Line ID and username are empty.');
         }
 
-        $listing = $this->listLines($username, 25);
-        $items = $listing['data'] ?? [];
+        $matches = [];
+        for ($page = 1; $page <= 5; $page++) {
+            $listing = $this->listLines($username, 100, $page);
+            $items = $listing['data'];
 
-        if (is_array($items)) {
             foreach ($items as $item) {
-                if (is_array($item) && ($item['username'] ?? null) === $username && isset($item['id'])) {
-                    return (int) $item['id'];
+                if (is_array($item) && ($item['username'] ?? null) === $username) {
+                    $id = self::parsePositiveInt($item['id'] ?? null);
+                    if ($id !== null) {
+                        $matches[$id] = $id;
+                    }
                 }
             }
+
+            if (count($items) < 100) {
+                break;
+            }
+        }
+
+        if (count($matches) === 1) {
+            return reset($matches);
+        }
+
+        if (count($matches) > 1) {
+            throw new ApiException(sprintf('Ambiguous Zeus line lookup: multiple lines matched username "%s". Set the Line ID custom field.', $username), 409);
         }
 
         throw new ApiException(sprintf('Zeus line not found for username "%s".', $username), 404);
     }
 
     /**
+     * Parse a strictly positive base-10 integer (rejecting floats like "12.9" or scientific notation like "1e3").
+     */
+    public static function parsePositiveInt(mixed $value): ?int
+    {
+        if (is_int($value)) {
+            return $value > 0 ? $value : null;
+        }
+
+        if (is_string($value)) {
+            $trimmed = trim($value);
+            if ($trimmed !== '' && preg_match('/^[1-9]\d*$/', $trimmed) === 1) {
+                return (int) $trimmed;
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * @param  array<string, mixed>|null  $payload
      * @return array<string, mixed>
      */
-    private function request(string $method, string $path, ?array $payload = null, ?string $idempotencyKey = null): array
-    {
+    private function request(
+        string $method,
+        string $path,
+        ?array $payload = null,
+        ?string $idempotencyKey = null,
+        bool $allowEmptyBody = false
+    ): array {
         if ($this->baseUrl === '' || $this->token === '') {
             throw new ApiException('Zeus server URL and API bearer token are required.');
+        }
+
+        $parsed = parse_url($this->baseUrl);
+        $scheme = strtolower((string) ($parsed['scheme'] ?? ''));
+        $host = (string) ($parsed['host'] ?? '');
+        if ($host === '' || ($scheme !== 'https' && $scheme !== 'http')) {
+            throw new ApiException('Zeus server URL must include a valid host and scheme.');
+        }
+        if ($scheme !== 'https' && ! $this->allowInsecureHttp) {
+            throw new ApiException('HTTPS is required for Zeus Reseller API requests. Enable "Secure" on the WHMCS server.');
         }
 
         $headers = [
             'Authorization' => 'Bearer '.$this->token,
             'Accept' => 'application/json',
-            'User-Agent' => 'zeus-whmcs-module/1.0',
+            'User-Agent' => 'zeus-whmcs-module/1.1',
         ];
 
         $body = null;
@@ -232,17 +338,22 @@ final class Client
         $status = $response['status'];
         $rawBody = trim($response['body']);
 
-        if ($status === 204 || ($status >= 200 && $status < 300 && $rawBody === '')) {
+        if ($status === 204 || ($allowEmptyBody && $status >= 200 && $status < 300 && $rawBody === '')) {
             return [];
         }
 
-        $decoded = json_decode($rawBody, true);
-        if (! is_array($decoded)) {
-            if ($status >= 200 && $status < 300) {
-                return [];
-            }
+        if ($rawBody === '') {
+            throw new ApiException(sprintf('Zeus API returned HTTP %d with an empty response body.', $status), $status);
+        }
 
+        try {
+            $decoded = json_decode($rawBody, true, 512, JSON_THROW_ON_ERROR);
+        } catch (JsonException) {
             throw new ApiException(sprintf('Zeus API returned HTTP %d with non-JSON response.', $status), $status);
+        }
+
+        if (! is_array($decoded)) {
+            throw new ApiException(sprintf('Zeus API returned HTTP %d with unexpected JSON root type.', $status), $status);
         }
 
         if ($status < 200 || $status >= 300) {
@@ -286,7 +397,7 @@ final class Client
             $headerLines[] = $k.': '.$v;
         }
 
-        curl_setopt_array($ch, [
+        $options = [
             CURLOPT_CUSTOMREQUEST => $method,
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_HTTPHEADER => $headerLines,
@@ -294,16 +405,28 @@ final class Client
             CURLOPT_TIMEOUT => $timeout,
             CURLOPT_SSL_VERIFYPEER => $verifyTls,
             CURLOPT_SSL_VERIFYHOST => $verifyTls ? 2 : 0,
-        ]);
-
+            CURLOPT_FOLLOWLOCATION => false,
+        ];
         if ($body !== null) {
-            curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
+            $options[CURLOPT_POSTFIELDS] = $body;
+        }
+
+        if (! curl_setopt_array($ch, $options)) {
+            $err = curl_error($ch) ?: 'Failed to configure cURL options';
+            curl_close($ch);
+
+            return ['status' => 0, 'body' => '', 'error' => $err];
         }
 
         $result = curl_exec($ch);
         $error = curl_error($ch);
+        $errno = curl_errno($ch);
         $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
         curl_close($ch);
+
+        if ($result === false && $error === '') {
+            $error = sprintf('cURL execution failed (errno %d)', $errno);
+        }
 
         return [
             'status' => $status,

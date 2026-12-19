@@ -70,25 +70,45 @@ function zeus_ConfigOptions(): array
 /**
  * Build a configured Zeus Reseller API client from WHMCS server params.
  *
- * Server Access Hash (or Server Password fallback) holds the Sanctum Bearer token.
+ * HTTPS is enforced by default to protect Sanctum Bearer tokens and subscriber credentials.
  *
  * @param  array<string, mixed>  $params
  */
 function zeus_buildClient(array $params, ?callable $transport = null): Client
 {
-    $scheme = ! empty($params['serversecure']) ? 'https' : 'http';
-    $host = trim((string) ($params['serverhostname'] ?: ($params['serverip'] ?? '')));
+    $allowInsecure = ! empty($params['zeus_allow_insecure_http']);
+    $isSecure = ! empty($params['serversecure']);
+    if (! $isSecure && ! $allowInsecure) {
+        throw new ApiException('HTTPS is required. Enable "Tick to use SSL Mode for Connections" on the WHMCS Zeus server.');
+    }
+
+    $scheme = $isSecure ? 'https' : 'http';
+    $host = trim((string) ($params['serverhostname'] ?? ''));
+    if ($host === '') {
+        $host = trim((string) ($params['serverip'] ?? ''));
+    }
+    if ($host === '' || preg_match('/\s/', $host) === 1 || str_contains($host, '/')) {
+        throw new ApiException('Invalid Zeus server hostname or IP address.');
+    }
+
     $port = trim((string) ($params['serverport'] ?? ''));
+    if ($port !== '' && (preg_match('/^\d+$/', $port) !== 1 || (int) $port < 1 || (int) $port > 65535)) {
+        throw new ApiException('Invalid Zeus server port.');
+    }
 
     $baseUrl = $scheme.'://'.$host;
     if ($port !== '' && ! (($scheme === 'https' && $port === '443') || ($scheme === 'http' && $port === '80'))) {
         $baseUrl .= ':'.$port;
     }
 
-    $token = trim((string) ($params['serveraccesshash'] ?: ($params['serverpassword'] ?? '')));
-    $verifyTls = ! empty($params['serversecure']);
+    $token = trim((string) ($params['serveraccesshash'] ?? ''));
+    if ($token === '') {
+        $token = trim((string) ($params['serverpassword'] ?? ''));
+    }
 
-    return new Client($baseUrl, $token, 15, $verifyTls, $transport);
+    $transport ??= is_callable($params['zeus_transport'] ?? null) ? $params['zeus_transport'] : null;
+
+    return new Client($baseUrl, $token, 15, $isSecure, $transport, $allowInsecure);
 }
 
 /**
@@ -96,14 +116,86 @@ function zeus_buildClient(array $params, ?callable $transport = null): Client
  */
 function zeus_storedLineId(array $params): ?int
 {
-    $field = trim((string) ($params['configoption5'] ?: 'Zeus Line ID'));
-    $raw = $params['customfields'][$field] ?? null;
+    $field = trim((string) ($params['configoption5'] ?? ''));
+    if ($field === '') {
+        $field = 'Zeus Line ID';
+    }
+    $customFields = is_array($params['customfields'] ?? null) ? $params['customfields'] : [];
 
-    if ($raw !== null && is_numeric($raw) && (int) $raw > 0) {
-        return (int) $raw;
+    return Client::parsePositiveInt($customFields[$field] ?? null);
+}
+
+/**
+ * @param  array<string, mixed>  $params
+ */
+function zeus_resolveCustomFieldId(array $params, string $fieldName): ?int
+{
+    if (is_callable($params['zeus_customfield_id_resolver'] ?? null)) {
+        return Client::parsePositiveInt(($params['zeus_customfield_id_resolver'])($params, $fieldName));
+    }
+
+    $pid = Client::parsePositiveInt($params['pid'] ?? null);
+    if ($pid === null) {
+        return null;
+    }
+
+    if (class_exists('WHMCS\\Database\\Capsule')) {
+        $id = \WHMCS\Database\Capsule::table('tblcustomfields')
+            ->where('type', 'product')
+            ->where('relid', $pid)
+            ->where('fieldname', $fieldName)
+            ->value('id');
+
+        return Client::parsePositiveInt($id);
     }
 
     return null;
+}
+
+/**
+ * Invoke WHMCS localAPI (or an injected test double) and verify result === 'success'.
+ *
+ * @param  array<string, mixed>  $params
+ * @param  array<string, mixed>  $payload
+ */
+function zeus_updateClientProduct(array $params, array $payload): void
+{
+    $caller = is_callable($params['zeus_local_api'] ?? null)
+        ? $params['zeus_local_api']
+        : (function_exists('localAPI') ? 'localAPI' : null);
+
+    if ($caller === null) {
+        throw new ApiException('WHMCS localAPI is unavailable; cannot persist Zeus line details.');
+    }
+
+    $result = $caller('UpdateClientProduct', $payload);
+    if (! is_array($result) || ($result['result'] ?? '') !== 'success') {
+        $msg = is_array($result) ? (string) ($result['message'] ?? 'unknown error') : 'unexpected response';
+        throw new ApiException('WHMCS UpdateClientProduct failed: '.$msg);
+    }
+}
+
+/**
+ * @param  array<string, mixed>  $params
+ */
+function zeus_idempotencyHostFingerprint(array $params): string
+{
+    $host = strtolower(trim((string) ($params['serverhostname'] ?? ($params['serverip'] ?? 'zeus'))));
+
+    return substr(hash('sha256', $host), 0, 8);
+}
+
+/**
+ * @param  array<string, mixed>  $params
+ */
+function zeus_safeAdminError(string $message): string
+{
+    $trimmed = trim($message);
+    if ($trimmed === '' || strtolower($trimmed) === 'success') {
+        return 'Zeus API operation failed.';
+    }
+
+    return $trimmed;
 }
 
 /**
@@ -118,7 +210,9 @@ function zeus_TestConnection(array $params): array
 
         return ['success' => true, 'error' => ''];
     } catch (Throwable $e) {
-        return ['success' => false, 'error' => $e->getMessage()];
+        zeus_log('TestConnection', $params, $e->getMessage());
+
+        return ['success' => false, 'error' => zeus_safeAdminError($e->getMessage())];
     }
 }
 
@@ -131,61 +225,123 @@ function zeus_CreateAccount(array $params): string
 {
     try {
         $client = zeus_buildClient($params);
-        $packageId = (int) ($params['configoption1'] ?? 0);
-        if ($packageId <= 0) {
+
+        $serviceId = Client::parsePositiveInt($params['serviceid'] ?? null);
+        if ($serviceId === null) {
+            return 'Invalid WHMCS Service ID; refusing to provision a credit-charging Zeus line.';
+        }
+
+        $packageId = Client::parsePositiveInt($params['configoption1'] ?? null);
+        if ($packageId === null) {
             return 'Invalid Zeus Package ID configured on this product.';
         }
 
-        $lineType = in_array($params['configoption2'] ?? 'official', ['official', 'trial'], true)
-            ? (string) $params['configoption2']
-            : 'official';
-        $deviceType = in_array($params['configoption3'] ?? 'm3u', ['m3u', 'mag', 'enigma'], true)
-            ? (string) $params['configoption3']
-            : 'm3u';
+        $rawLineType = trim((string) ($params['configoption2'] ?? 'official'));
+        if (! in_array($rawLineType, ['official', 'trial'], true)) {
+            return sprintf('Invalid Zeus Line Type "%s" (expected official or trial).', $rawLineType);
+        }
 
-        $macField = trim((string) ($params['configoption4'] ?: 'MAC Address'));
-        $mac = trim((string) ($params['customfields'][$macField] ?? ''));
+        $rawDeviceType = trim((string) ($params['configoption3'] ?? 'm3u'));
+        if (! in_array($rawDeviceType, ['m3u', 'mag', 'enigma'], true)) {
+            return sprintf('Invalid Zeus Device Type "%s" (expected m3u, mag, or enigma).', $rawDeviceType);
+        }
 
-        $serviceId = (int) ($params['serviceid'] ?? 0);
+        $customFields = is_array($params['customfields'] ?? null) ? $params['customfields'] : [];
+        $macField = trim((string) ($params['configoption4'] ?? ''));
+        if ($macField === '') {
+            $macField = 'MAC Address';
+        }
+        $mac = trim((string) ($customFields[$macField] ?? ''));
+        if (in_array($rawDeviceType, ['mag', 'enigma'], true)) {
+            if ($mac === '' || preg_match('/^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/', $mac) !== 1) {
+                return sprintf('Valid subscriber MAC address is required in custom field "%s" for %s lines.', $macField, strtoupper($rawDeviceType));
+            }
+        }
+
+        $lineIdField = trim((string) ($params['configoption5'] ?? ''));
+        if ($lineIdField === '') {
+            $lineIdField = 'Zeus Line ID';
+        }
+
+        // Pre-validate numeric custom field ID BEFORE spending reseller credits.
+        $lineIdCustomFieldId = zeus_resolveCustomFieldId($params, $lineIdField);
+        $hasLocalApi = is_callable($params['zeus_local_api'] ?? null) || function_exists('localAPI');
+        if ($hasLocalApi && $lineIdCustomFieldId === null) {
+            return sprintf('Product custom field "%s" was not found; create it as an admin-only field before provisioning.', $lineIdField);
+        }
+
         $clientId = (int) ($params['userid'] ?? 0);
+        $idempotencyKey = trim((string) ($params['zeus_idempotency_key'] ?? ''));
+        if ($idempotencyKey === '') {
+            $idempotencyKey = sprintf(
+                'whmcs-create-%s-s%d-p%d',
+                zeus_idempotencyHostFingerprint($params),
+                $serviceId,
+                $packageId
+            );
+        }
 
         $payload = [
             'package_id' => $packageId,
-            'line_type' => $lineType,
-            'device_type' => $deviceType,
+            'line_type' => $rawLineType,
+            'device_type' => $rawDeviceType,
             'username' => trim((string) ($params['username'] ?? '')) ?: null,
             'password' => trim((string) ($params['password'] ?? '')) ?: null,
-            'mac_address' => $mac !== '' ? $mac : null,
+            'mac_address' => $mac !== '' ? strtoupper($mac) : null,
             'notes' => sprintf('WHMCS service #%d (client #%d)', $serviceId, $clientId),
         ];
 
-        $response = $client->createLine($payload, $serviceId > 0 ? 'whmcs-create-'.$serviceId : null);
+        $response = $client->createLine($payload, $idempotencyKey);
         $data = is_array($response['data'] ?? null) ? $response['data'] : [];
+        $lineId = Client::parsePositiveInt($data['id'] ?? null);
+        if ($lineId === null) {
+            throw new ApiException('Zeus API did not return a valid Line ID.');
+        }
 
-        // Persist returned credentials & line ID into WHMCS service model when available.
-        if (isset($params['model']) && is_object($params['model']) && method_exists($params['model'], 'save')) {
+        // Persist credentials and numeric custom field ID via WHMCS UpdateClientProduct (which encrypts servicepassword).
+        if ($hasLocalApi) {
+            $updatePayload = [
+                'serviceid' => $serviceId,
+                'customfields' => base64_encode(serialize([$lineIdCustomFieldId => (string) $lineId])),
+            ];
+            if (! empty($data['username'])) {
+                $updatePayload['serviceusername'] = (string) $data['username'];
+            }
+            if (! empty($data['password'])) {
+                $updatePayload['servicepassword'] = (string) $data['password'];
+            }
+
+            try {
+                zeus_updateClientProduct($params, $updatePayload);
+            } catch (Throwable $persistErr) {
+                zeus_log('CreateAccount.Persist', $params, sprintf('line_id=%d error=%s', $lineId, $persistErr->getMessage()));
+
+                return sprintf(
+                    'Zeus line #%d was provisioned, but WHMCS failed to save the Line ID/credentials (%s). Reconcile manually.',
+                    $lineId,
+                    $persistErr->getMessage()
+                );
+            }
+        } elseif (isset($params['model']) && is_object($params['model']) && method_exists($params['model'], 'save')) {
+            if (! empty($data['password']) && ! function_exists('encrypt')) {
+                return sprintf('Zeus line #%d was provisioned, but WHMCS encrypt() is unavailable to store credentials safely.', $lineId);
+            }
             if (! empty($data['username'])) {
                 $params['model']->username = (string) $data['username'];
             }
             if (! empty($data['password'])) {
-                $params['model']->password = function_exists('encrypt') ? encrypt((string) $data['password']) : (string) $data['password'];
+                $params['model']->password = encrypt((string) $data['password']);
             }
-            $params['model']->save();
-        }
-
-        if (! empty($data['id']) && function_exists('localAPI') && $serviceId > 0) {
-            $lineIdField = trim((string) ($params['configoption5'] ?: 'Zeus Line ID'));
-            localAPI('UpdateClientProduct', [
-                'serviceid' => $serviceId,
-                'customfields' => base64_encode(serialize([$lineIdField => (string) $data['id']])),
-            ]);
+            if ($params['model']->save() === false) {
+                return sprintf('Zeus line #%d was provisioned, but saving WHMCS service model failed.', $lineId);
+            }
         }
 
         return 'success';
     } catch (Throwable $e) {
         zeus_log('CreateAccount', $params, $e->getMessage());
 
-        return $e->getMessage();
+        return zeus_safeAdminError($e->getMessage());
     }
 }
 
@@ -205,7 +361,7 @@ function zeus_SuspendAccount(array $params): string
     } catch (Throwable $e) {
         zeus_log('SuspendAccount', $params, $e->getMessage());
 
-        return $e->getMessage();
+        return zeus_safeAdminError($e->getMessage());
     }
 }
 
@@ -225,7 +381,7 @@ function zeus_UnsuspendAccount(array $params): string
     } catch (Throwable $e) {
         zeus_log('UnsuspendAccount', $params, $e->getMessage());
 
-        return $e->getMessage();
+        return zeus_safeAdminError($e->getMessage());
     }
 }
 
@@ -245,29 +401,37 @@ function zeus_TerminateAccount(array $params): string
     } catch (Throwable $e) {
         zeus_log('TerminateAccount', $params, $e->getMessage());
 
-        return $e->getMessage();
+        return zeus_safeAdminError($e->getMessage());
     }
 }
 
 /**
  * Update subscriber line password (PATCH /api/reseller/v1/lines/{id}).
  *
+ * Note: WHMCS may display ChangePassword error strings directly to the customer,
+ * so technical details are logged and a sanitized error message is returned.
+ *
  * @param  array<string, mixed>  $params
  */
 function zeus_ChangePassword(array $params): string
 {
     try {
+        $newPassword = trim((string) ($params['password'] ?? ''));
+        if ($newPassword === '') {
+            return 'New password cannot be empty.';
+        }
+
         $client = zeus_buildClient($params);
         $lineId = $client->resolveLineId(zeus_storedLineId($params), (string) ($params['username'] ?? ''));
         $client->updateLine($lineId, [
-            'password' => (string) ($params['password'] ?? ''),
+            'password' => $newPassword,
         ]);
 
         return 'success';
     } catch (Throwable $e) {
         zeus_log('ChangePassword', $params, $e->getMessage());
 
-        return $e->getMessage();
+        return 'Unable to update subscription password right now. Please contact support.';
     }
 }
 
@@ -278,39 +442,87 @@ function zeus_ChangePassword(array $params): string
  */
 function zeus_Renew(array $params): string
 {
+    return zeus_performExtend($params, 'renew');
+}
+
+/**
+ * Admin custom button for manual line extension (uses a distinct idempotency scope from automatic renewals).
+ *
+ * @param  array<string, mixed>  $params
+ */
+function zeus_ExtendLine(array $params): string
+{
+    return zeus_performExtend($params, 'extend');
+}
+
+/**
+ * @param  array<string, mixed>  $params
+ */
+function zeus_performExtend(array $params, string $scope): string
+{
     try {
         $client = zeus_buildClient($params);
-        $packageId = (int) ($params['configoption1'] ?? 0);
-        if ($packageId <= 0) {
+
+        $serviceId = Client::parsePositiveInt($params['serviceid'] ?? null);
+        if ($serviceId === null) {
+            return 'Invalid WHMCS Service ID; refusing to execute a credit-charging extension.';
+        }
+
+        $packageId = Client::parsePositiveInt($params['configoption1'] ?? null);
+        if ($packageId === null) {
             return 'Invalid Zeus Package ID configured on this product.';
         }
 
-        $lineType = in_array($params['configoption2'] ?? 'official', ['official', 'trial'], true)
-            ? (string) $params['configoption2']
-            : 'official';
+        $lineType = trim((string) ($params['configoption2'] ?? 'official'));
+        if (! in_array($lineType, ['official', 'trial'], true)) {
+            return sprintf('Invalid Zeus Line Type "%s" (expected official or trial).', $lineType);
+        }
 
         $lineId = $client->resolveLineId(zeus_storedLineId($params), (string) ($params['username'] ?? ''));
-        $serviceId = (int) ($params['serviceid'] ?? 0);
-        $key = $serviceId > 0 ? sprintf('whmcs-renew-%d-%s', $serviceId, gmdate('Y-m-d')) : null;
+
+        $key = trim((string) ($params['zeus_idempotency_key'] ?? ''));
+        if ($key === '') {
+            $hostFp = zeus_idempotencyHostFingerprint($params);
+            $invoiceId = Client::parsePositiveInt($params['invoiceid'] ?? null);
+            $upgradeId = Client::parsePositiveInt($params['upgradeid'] ?? null);
+            $nextDue = (isset($params['model']) && is_object($params['model']) && isset($params['model']->nextduedate))
+                ? trim((string) $params['model']->nextduedate)
+                : '';
+
+            if ($scope === 'renew' && $invoiceId !== null) {
+                $key = sprintf('whmcs-renew-%s-s%d-inv%d', $hostFp, $serviceId, $invoiceId);
+            } elseif ($scope === 'upgrade' && $upgradeId !== null) {
+                $key = sprintf('whmcs-upgrade-%s-s%d-upg%d', $hostFp, $serviceId, $upgradeId);
+            } elseif ($scope === 'renew' && $nextDue !== '' && $nextDue !== '0000-00-00') {
+                $key = sprintf('whmcs-renew-%s-s%d-p%d-due-%s', $hostFp, $serviceId, $packageId, $nextDue);
+            } else {
+                $key = sprintf('whmcs-%s-%s-s%d-p%d-%s', $scope, $hostFp, $serviceId, $packageId, gmdate('Y-m-d'));
+            }
+        }
 
         $client->extendLine($lineId, $packageId, $lineType, $key);
 
         return 'success';
     } catch (Throwable $e) {
-        zeus_log('Renew', $params, $e->getMessage());
+        zeus_log(ucfirst($scope), $params, $e->getMessage());
 
-        return $e->getMessage();
+        return zeus_safeAdminError($e->getMessage());
     }
 }
 
 /**
- * Package upgrade/change delegates to Zeus line extend with the new product's package_id.
+ * Package changes are NOT silently wired to paid /extend calls to prevent unintended credit charges
+ * on prorated upgrades or configurable option changes.
  *
  * @param  array<string, mixed>  $params
  */
 function zeus_ChangePackage(array $params): string
 {
-    return zeus_Renew($params);
+    if (! empty($params['zeus_allow_changepackage_extend'])) {
+        return zeus_performExtend($params, 'upgrade');
+    }
+
+    return 'Automatic Zeus package switching via /extend is disabled to prevent unintended credit deductions. Use "Extend Line" or update the line in Zeus Panel.';
 }
 
 /**
@@ -322,7 +534,7 @@ function zeus_AdminCustomButtonArray(): array
 {
     return [
         'Kill Active Sessions' => 'KillSessions',
-        'Extend Line' => 'Renew',
+        'Extend Line' => 'ExtendLine',
     ];
 }
 
@@ -342,7 +554,7 @@ function zeus_KillSessions(array $params): string
     } catch (Throwable $e) {
         zeus_log('KillSessions', $params, $e->getMessage());
 
-        return $e->getMessage();
+        return zeus_safeAdminError($e->getMessage());
     }
 }
 
@@ -359,6 +571,7 @@ function zeus_ClientArea(array $params): array
         'password' => (string) ($params['password'] ?? ''),
         'serverHost' => (string) ($params['serverhostname'] ?: ($params['serverip'] ?? '')),
         'line' => null,
+        'isExpired' => false,
         'error' => null,
     ];
 
@@ -366,11 +579,18 @@ function zeus_ClientArea(array $params): array
         $client = zeus_buildClient($params);
         $lineId = $client->resolveLineId(zeus_storedLineId($params), $vars['username']);
         $response = $client->getLine($lineId);
-        $vars['line'] = is_array($response['data'] ?? null) ? $response['data'] : null;
-    } catch (ApiException $e) {
-        $vars['error'] = $e->getMessage();
+        $line = is_array($response['data'] ?? null) ? $response['data'] : null;
+        $vars['line'] = $line;
+
+        if (is_array($line) && ! empty($line['expires_at']) && is_string($line['expires_at'])) {
+            $ts = strtotime($line['expires_at']);
+            if ($ts !== false && $ts < time()) {
+                $vars['isExpired'] = true;
+            }
+        }
     } catch (Throwable $e) {
-        $vars['error'] = 'Unable to load live stream status.';
+        zeus_log('ClientArea', $params, $e->getMessage());
+        $vars['error'] = 'Unable to load live stream status right now.';
     }
 
     return [
@@ -380,13 +600,28 @@ function zeus_ClientArea(array $params): array
 }
 
 /**
+ * Log strictly allowlisted non-sensitive context to WHMCS module log.
+ *
  * @param  array<string, mixed>  $params
  */
 function zeus_log(string $action, array $params, string $message): void
 {
-    if (function_exists('logModuleCall')) {
-        $safe = $params;
-        unset($safe['serverpassword'], $safe['serveraccesshash'], $safe['password']);
+    if (! function_exists('logModuleCall')) {
+        return;
+    }
+
+    $safe = [
+        'serviceid' => $params['serviceid'] ?? null,
+        'userid' => $params['userid'] ?? null,
+        'pid' => $params['pid'] ?? null,
+        'serverid' => $params['serverid'] ?? null,
+        'serverhostname' => $params['serverhostname'] ?? null,
+        'serversecure' => ! empty($params['serversecure']),
+    ];
+
+    try {
         logModuleCall('zeus', $action, $safe, $message);
+    } catch (Throwable) {
+        // Never allow logging failures to mask the primary provisioning outcome.
     }
 }

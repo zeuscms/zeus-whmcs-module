@@ -19,13 +19,20 @@
                 </tr>
                 <tr>
                     <th>Password</th>
-                    <td><code>{$password|escape}</code></td>
+                    <td>
+                        <details>
+                            <summary style="cursor: pointer;">Show password</summary>
+                            <code style="display: inline-block; margin-top: 6px;">{$password|escape}</code>
+                        </details>
+                    </td>
                 </tr>
                 {if $line}
                     <tr>
                         <th>Status</th>
                         <td>
-                            {if $line.enabled && !$line.blocked}
+                            {if $isExpired}
+                                <span class="label label-warning">Expired</span>
+                            {elseif $line.enabled && !$line.blocked}
                                 <span class="label label-success">Active</span>
                             {else}
                                 <span class="label label-danger">Suspended</span>
