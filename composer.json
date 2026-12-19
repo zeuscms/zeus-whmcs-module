@@ -1,0 +1,21 @@
+{
+  "name": "zeuscms/zeus-whmcs-module",
+  "description": "Official WHMCS provisioning server module for the Zeus IPTV & OTT Panel Reseller Product API (/api/reseller/v1).",
+  "type": "library",
+  "license": "MIT",
+  "homepage": "https://iptvcms.com",
+  "keywords": ["iptv", "ott", "whmcs", "whmcs-module", "zeus", "iptvcms", "provisioning"],
+  "require": {
+    "php": "^8.1",
+    "ext-curl": "*",
+    "ext-json": "*"
+  },
+  "autoload": {
+    "psr-4": {
+      "Zeus\\Whmcs\\": "modules/servers/zeus/lib/"
+    }
+  },
+  "scripts": {
+    "test": "php tests/run.php"
+  }
+}

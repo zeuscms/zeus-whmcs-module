@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        php-version: ['8.1', '8.2', '8.3', '8.4']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php-version }}
+          extensions: curl, json
+      - name: PHP syntax lint
+        run: |
+          php -l modules/servers/zeus/lib/Client.php
+          php -l modules/servers/zeus/zeus.php
+          php -l tests/run.php
+      - name: Run test suite
+        run: php tests/run.php
